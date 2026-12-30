@@ -16,7 +16,7 @@ use std::time::Duration;
 use penkaku_core::config::{PageSettings, Settings};
 use penkaku_doc::EditDoc;
 use penkaku_core::handwriting::StyleFile;
-use penkaku_template::Template;
+use penkaku_template::{Template, TemplateKind, table::Background};
 use penkaku_core::font::Font;
 use penkaku_core::font::fix;
 use penkaku_core::font::fontset::RunFonts;
@@ -191,7 +191,35 @@ impl Geom {
     }
 }
 
+/// The original form belongs to the screen, never to the document or its pen paths.
+struct PageBackground {
+    placement: Background,
+    image: Arc<RenderImage>,
+}
+
+impl PageBackground {
+    fn load(template: Option<&Template>, assets: &std::path::Path) -> Vec<Option<Self>> {
+        let Some(TemplateKind::Table(table)) = template.map(|t| &t.kind) else {
+            return Vec::new();
+        };
+        table.pages.iter().map(|page| {
+            let placement = page.background.as_ref()?;
+            let grey = image::open(assets.join(&placement.file)).ok()?.to_luma8();
+            let image = crate::templates_view::render_grey(&grey, placement.opacity);
+            Some(Self { placement: placement.clone(), image })
+        }).collect()
+    }
+
+    fn paint(&self, window: &mut Window, paper: Bounds<Pixels>, zoom: f32) {
+        let bg = &self.placement;
+        let origin = paper.origin + point(px(bg.x * zoom), px(bg.y * zoom));
+        let rect = Bounds::new(origin, size(px(bg.w * zoom), px(bg.h * zoom)));
+        let _ = window.paint_image(paper, rect, Corners::default(), self.image.clone(), 0, false);
+    }
+}
+
 pub struct DocView {
+    backgrounds: Arc<Vec<Option<PageBackground>>>,
     doc: EditDoc,
     layout: Arc<Document>,
     /// Pen colour per char, computed with the layout.
@@ -245,6 +273,7 @@ impl DocView {
             layout: Arc::new(Document::default()),
             ink_of: Arc::default(),
             paths: Rc::default(),
+            backgrounds: Arc::default(),
             deform_cache: Arc::default(),
             has_font: false,
             focus,
@@ -303,6 +332,7 @@ impl DocView {
 
     pub fn replace_doc(&mut self, doc: EditDoc, cx: &mut Context<Self>) {
         self.doc = doc;
+        self.prepare_blank_form(cx.global::<AppState>().active_template().as_ref());
         self.edited(cx);
     }
 
@@ -322,8 +352,24 @@ impl DocView {
                 // New fonts: cached glyphs are keyed by address, start over.
                 self.deform_cache = Arc::default();
             }
+            if self.layout_key.as_ref().is_none_or(|old| old.3 != key.3) {
+                self.backgrounds = Arc::new(PageBackground::load(key.3.as_ref(), &st.template_lib.assets));
+                self.prepare_blank_form(key.3.as_ref());
+            }
             self.layout_key = Some(key);
             self.relayout(cx);
+        }
+    }
+
+    fn prepare_blank_form(&mut self, template: Option<&Template>) {
+        // A new blank form needs a text position in every cell, including later pages.
+        if self.doc.is_empty() && let Some(TemplateKind::Table(table)) = template.map(|t| &t.kind) {
+            let count = table.pages.iter().flat_map(|p| &p.tables).map(|t| t.cells.len()).sum::<usize>();
+            if count > 1 {
+                let breaks = layout::CELL_BREAK.to_string().repeat(count - 1);
+                self.doc = EditDoc::from_text(&breaks);
+                self.doc.move_to(0, false);
+            }
         }
     }
 
@@ -793,8 +839,17 @@ impl DocView {
     }
 
     /// Layout point of the 书写原点 marker.
-    fn origin_point(&self, cx: &App) -> (f32, f32) {
-        self.origin_drag.unwrap_or_else(|| sheet(&cx.global::<AppState>().settings.page).origin_point(cx.global::<AppState>().settings.page.origin))
+    fn origin_point(&self, k: usize, cx: &App) -> (f32, f32) {
+        let page = &cx.global::<AppState>().settings.page;
+        if let Some(p) = self.origin_drag {
+            return p;
+        }
+        if page.origin == penkaku_core::profile::Origin::Frame
+            && let Some((left, top, _, _)) = penkaku_output::plan::table_frame(&self.layout, k)
+        {
+            return (left, top);
+        }
+        sheet(page).origin_point(page.origin)
     }
 
     fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -810,8 +865,8 @@ impl DocView {
         }
         // Grab the 书写原点 marker (drawn on every page; drag it on any).
         if let Some(g) = self.geom.get() {
-            let (_, x, y) = g.unproject(e.position, self.layout.pages.len().max(1));
-            let o = self.origin_point(cx);
+            let (k, x, y) = g.unproject(e.position, self.layout.pages.len().max(1));
+            let o = self.origin_point(k, cx);
             if (x - o.0).hypot(y - o.1) <= ORIGIN_GRAB_MM.max(8.0 / g.zoom) {
                 self.origin_drag = Some(o);
                 cx.notify();
@@ -885,13 +940,20 @@ impl DocView {
             self.track_hover(e.position, cx);
         }
     }
-    fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.selecting) {
             self.apply_painter(cx);
         }
         if let Some(p) = self.origin_drag.take() {
             let st = cx.global_mut::<AppState>();
-            st.settings.page.origin = sheet(&st.settings.page).snap_origin(p, ORIGIN_SNAP_MM);
+            let k = self.geom.get().map_or(0, |g| g.unproject(event.position, self.layout.pages.len().max(1)).0);
+            let near_frame = penkaku_output::plan::table_frame(&self.layout, k)
+                .is_some_and(|(left, top, _, _)| (p.0 - left).hypot(p.1 - top) <= ORIGIN_SNAP_MM);
+            st.settings.page.origin = if near_frame {
+                penkaku_core::profile::Origin::Frame
+            } else {
+                sheet(&st.settings.page).snap_origin(p, ORIGIN_SNAP_MM)
+            };
             st.save_settings();
             cx.notify();
         }
@@ -1019,8 +1081,11 @@ impl Render for DocView {
         let marked = self.doc.marked();
         let show_caret = focused && self.caret_visible && sel.is_empty();
         let zoom = self.zoom;
-        let show_guides = cx.global::<AppState>().settings.ui.show_guides;
-        let origin_pt = self.origin_point(cx);
+        let ui_settings = &cx.global::<AppState>().settings.ui;
+        let show_guides = ui_settings.show_guides;
+        let backgrounds = ui_settings.show_table_background.then(|| self.backgrounds.clone());
+        let origins: Arc<Vec<_>> = Arc::new((0..pages).map(|k| self.origin_point(k, cx)).collect());
+        let menu_origins = origins.clone();
         let geom_out = self.geom.clone();
         let menu_geom = self.geom.clone();
         let reveal = std::mem::take(&mut self.reveal_caret);
@@ -1117,6 +1182,12 @@ impl Render for DocView {
                             // Word's sheet: soft drop shadow on the grey desk.
                             window.paint_drop_shadows(paper, Corners::default(), &page_shadow);
                             window.paint_quad(fill(paper, gpui_kit::white()));
+                            if let Some(pages) = &backgrounds
+                                && !pages.is_empty()
+                                && let Some(bg) = &pages[k % pages.len()]
+                            {
+                                bg.paint(window, paper, g.zoom);
+                            }
                             let ruled = layout_doc.pages.get(k).is_some_and(|p| !p.guides.is_empty());
                             if !ruled {
                                 let (l, t, r, b) = page.margins;
@@ -1187,7 +1258,8 @@ impl Render for DocView {
                         // 书写原点: a blue ring where the pen tip must stand at job start.
                         let ring = px((1.6 * g.zoom).max(5.0));
                         for &k in &visible {
-                            let c = g.screen(k, origin_pt.0, origin_pt.1);
+                            let (x, y) = origins[k];
+                            let c = g.screen(k, x, y);
                             let b = Bounds::new(c - point(ring, ring), size(ring * 2.0, ring * 2.0));
                             window.paint_quad(quad(b, ring, transparent_black(), px(2.0), ORIGIN_BLUE, BorderStyle::Solid));
                         }
@@ -1220,7 +1292,8 @@ impl Render for DocView {
             .context_menu(move |m, window, cx| {
                 // On the 书写原点 marker: ChiXie3's origin menu; elsewhere the edit commands.
                 let near_origin = menu_geom.get().is_some_and(|g| {
-                    let (_, x, y) = g.unproject(window.mouse_position(), pages);
+                    let (k, x, y) = g.unproject(window.mouse_position(), pages);
+                    let origin_pt = menu_origins[k];
                     (x - origin_pt.0).hypot(y - origin_pt.1) <= ORIGIN_GRAB_MM.max(8.0 / g.zoom)
                 });
                 if near_origin {
