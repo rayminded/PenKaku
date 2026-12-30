@@ -108,7 +108,12 @@ impl LibraryStore {
     }
 
     pub fn load(&self, id: i64) -> Result<Font> {
-        Ok(self.library().load(&FontKey::from_local_id(id))?.0)
+        let key = FontKey::from_local_id(id);
+        let entry = self.entries.read().expect("entries lock").iter().find(|e| e.key == key).cloned();
+        if let Some(entry) = entry {
+            return Ok(FontLibrary::load_entry(&entry)?.0);
+        }
+        Ok(self.library().load(&key)?.0)
     }
 
     pub fn remove(&self, id: i64) -> Result<()> {

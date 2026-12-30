@@ -126,6 +126,12 @@ impl FontLibrary {
     /// Load a font's glyphs (from its first copy that parses).
     pub fn load(&self, key: &FontKey) -> Result<(Font, FontMeta)> {
         let e = self.find(key).ok_or_else(|| Error::Font(format!("font {key} is not in the library")))?;
+        Self::load_entry(&e)
+    }
+
+    /// Use an existing library scan when loading a batch of previews.
+    pub fn load_entry(e: &LibEntry) -> Result<(Font, FontMeta)> {
+        let key = &e.key;
         let mut last = Error::Font(format!("font {key}: no readable copy"));
         for p in std::iter::once(&e.path).chain(&e.copies) {
             match std::fs::read(p).map_err(Error::from).and_then(|b| svg::read(&b)) {

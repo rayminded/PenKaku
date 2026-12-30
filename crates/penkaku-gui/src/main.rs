@@ -78,6 +78,10 @@ fn main() {
         Settings::default()
     });
     let config_dir = settings_path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+    if !fake && std::env::current_exe().ok().and_then(|exe| penkaku_core::config::portable_dir(&exe)).is_some() {
+        settings.fonts.library_dir.get_or_insert_with(|| config_dir.join("Fonts"));
+        settings.templates.library_dir.get_or_insert_with(|| config_dir.join("Templates"));
+    }
     if fake {
         // The demo never touches the real font and template libraries in Documents.
         settings.fonts.library_dir = Some(config_dir.join("Fonts"));

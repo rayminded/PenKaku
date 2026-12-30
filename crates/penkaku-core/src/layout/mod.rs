@@ -481,11 +481,17 @@ impl Document {
 
     /// Caret index for a point on `page` (mm): the line under y (or the nearest), then nearest x.
     pub fn index_at(&self, page: usize, x: f32, y: f32) -> usize {
+        // Cells on the same row share a vertical band. Resolve the cell first, even
+        // when it contains no ink, so a click in a blank field can move the caret.
+        let cell = self.cells.iter().find(|c| {
+            let (left, top, right, bottom) = c.rect;
+            c.page == page && x >= left && x < right && y <= top && y > bottom
+        });
         let best = self
             .lines
             .iter()
             .enumerate()
-            .filter(|(_, l)| l.page == page)
+            .filter(|(_, l)| l.page == page && cell.is_none_or(|c| l.start >= c.start && l.start <= c.end))
             .min_by(|(_, a), (_, b)| {
                 let d = |l: &LineInfo| if y <= l.top && y >= l.bottom { 0.0 } else { (y - (l.top + l.bottom) / 2.0).abs() };
                 d(a).total_cmp(&d(b))

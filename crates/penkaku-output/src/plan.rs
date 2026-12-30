@@ -64,13 +64,28 @@ impl OutputOptions {
     }
 }
 
-/// Page `k` of `doc` as written. With the defaults (之字型, 框线起点, 不旋转) this is a clone, so
-/// the G-code stays byte-identical to the layout's.
+/// The entire form, including empty cells. A document's margins describe only its first page.
+pub fn table_frame(doc: &Document, k: usize) -> Option<(f32, f32, f32, f32)> {
+    if !doc.cells.iter().any(|c| c.page == k) {
+        return None;
+    }
+    doc.pages.get(k)?.guides.iter().flat_map(|g| [g.a, g.b])
+        .map(|(x, y)| (x, y, x, y))
+        .reduce(|(l, t, r, b), (x, y, _, _)| (l.min(x), t.max(y), r.max(x), b.min(y)))
+}
+
+/// Page `k` of `doc` as written. A form's frame origin follows its own outer corner.
 pub fn plan(doc: &Document, k: usize, o: &OutputOptions) -> Page {
     let mut page = doc.pages[k].clone();
     let turn = o.rotation.turns(k);
-    let (ox, oy) = o.sheet.origin_point(o.origin);
     let (w, h) = o.sheet.frame();
+    let (left, top, right, bottom) = if o.origin == Origin::Frame {
+        table_frame(doc, k).unwrap_or((0.0, 0.0, w, -h))
+    } else {
+        (0.0, 0.0, w, -h)
+    };
+    let (ox, oy) = if o.origin == Origin::Frame { (left, top) } else { o.sheet.origin_point(o.origin) };
+    let turn_point = |(x, y): (f32, f32)| (left + right - x, top + bottom - y);
     match o.path_plan {
         PathPlan::Raster => {}
         // ChiXie3 reverses a row's text, not a grid's cells: 弓字型 leaves 作文格 pages as they
@@ -80,7 +95,7 @@ pub fn plan(doc: &Document, k: usize, o: &OutputOptions) -> Page {
         PathPlan::Nearest => {
             // The pen starts at the origin; in layout mm that is the origin point, turned with
             // the page (the 180° turn is its own inverse).
-            let start = if turn { (w - ox, -h - oy) } else { (ox, oy) };
+            let start = if turn { turn_point((ox, oy)) } else { (ox, oy) };
             let d = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).hypot(a.1 - b.1);
             order_rows(doc, &mut page, start, |_, pen, fwd, back| d(pen, back) < d(pen, fwd));
         }
@@ -88,7 +103,7 @@ pub fn plan(doc: &Document, k: usize, o: &OutputOptions) -> Page {
     if turn || (ox, oy) != (0.0, 0.0) {
         // 180° about the frame centre (w/2, -h/2): the turned page fills the same frame.
         let f = |(x, y): (f32, f32)| {
-            let (x, y) = if turn { (w - x, -h - y) } else { (x, y) };
+            let (x, y) = if turn { turn_point((x, y)) } else { (x, y) };
             (x - ox, y - oy)
         };
         for s in &mut page.strokes {
@@ -294,6 +309,26 @@ mod tests {
         let (u0, v0, u1, v1) = ext(&once);
         assert!(((u1 - u0) - (x1 - x0)).abs() < 1e-4 && ((v1 - v0) - (y1 - y0)).abs() < 1e-4);
         assert!((u0 - (w - x1)).abs() < 1e-4 && (v1 - (-h - y0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn different_form_pages_use_their_own_frame_corners() {
+        use penkaku_core::layout::{CellBox, Ruling, CELL_BREAK};
+        let cell = |x, y, w, h| CellBox { x, y, w, h, ..Default::default() };
+        let p = PageParams {
+            mm_per_unit: 1.0,
+            ruling: Ruling::Table { pages: vec![vec![cell(0., 0., 60., 40.)], vec![cell(3., 1., 50., 30.), cell(3., 31., 50., 20.)]] },
+            ..Default::default()
+        };
+        let input = layout(&format!("a{CELL_BREAK}b"), &font(), &p);
+        for rotation in [PageRotation::None, PageRotation::Even180] {
+            let output = plan(&input, 1, &OutputOptions { rotation, ..opts() });
+            assert!(output.guides.iter().any(|g| g.a == (0., 0.) || g.b == (0., 0.)));
+            assert!(output.guides.iter().any(|g| g.a == (50., -50.) || g.b == (50., -50.)));
+            let expected = if rotation == PageRotation::None { (0., -30.) } else { (-20., -50.) };
+            assert!(!output.strokes.is_empty());
+            assert!(output.strokes.iter().flatten().all(|&(_, y)| y >= expected.1 && y <= expected.0), "{:?}", output.strokes);
+        }
     }
 
     #[test]

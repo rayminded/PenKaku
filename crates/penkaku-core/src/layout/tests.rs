@@ -545,6 +545,16 @@ fn table_segments_fill_cells_then_the_next_page() {
 }
 
 #[test]
+fn click_empty_form_cells_on_the_same_row() {
+    let b = CELL_BREAK;
+    let doc = layout(&format!("{b}{b}{b}"), &x_font(), &table(two_by_two(Overflow::Clip)));
+    assert_eq!(doc.index_at(0, 10.0, -5.0), 0);
+    assert_eq!(doc.index_at(0, 30.0, -5.0), 1);
+    assert_eq!(doc.index_at(0, 30.0, -15.0), 3);
+    assert!(doc.pages[0].strokes.is_empty());
+}
+
+#[test]
 fn clip_drops_what_does_not_fit() {
     // 18 mm inside, X is 5 mm: three per row, one row.
     let doc = layout("XXXXXX", &x_font(), &table(two_by_two(Overflow::Clip)));
